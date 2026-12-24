@@ -7,7 +7,7 @@ include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = GmailActions
 
-GmailActions_FILES = Tweak.x
+GmailActions_FILES = Tweak.x GMAChainStore.m
 GmailActions_CFLAGS = -fobjc-arc -O2 -Wno-unused-function
 GmailActions_LDFLAGS = -Wl,-no_fixup_chains
 GmailActions_FRAMEWORKS = Foundation UIKit UserNotifications

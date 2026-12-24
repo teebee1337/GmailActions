@@ -5,6 +5,7 @@
 #import <objc/runtime.h>
 #import <stdio.h>
 #import <stdarg.h>
+#import "GMAChainStore.h"
 
 @interface GBTNotificationActionController : NSObject
 - (void)handleBackgroundActionWithIdentifier:(NSString *)identifier
@@ -58,14 +59,8 @@ static NSString *const kGmailActionMarkAsReadAndDeleteStr = @"101";
 static NSString *const kMarkAsReadAndArchiveTitle = @"Mark as Read & Archive";
 static NSString *const kMarkAsReadAndDeleteTitle = @"Mark as Read & Delete";
 
-static NSTimeInterval const kGMAInFlightTimeoutSeconds = 15.0;
-static char const kChainedActionKey = 'k';
-
-// Thread-safe tracking of pending combined actions and preferences
-static NSMutableDictionary<NSString *, NSDictionary *> *gPendingChainedActions = nil;
-static NSInteger gInFlightChainedAction = 0;
-static CFAbsoluteTime gInFlightChainedTimestamp = 0;
-static NSString *gInFlightChainedKey = nil;
+// Serialized request-scoped chain state and user preferences.
+static GMAChainStore *gPendingChains = nil;
 static dispatch_queue_t gPendingActionsQueue = nil;
 static dispatch_queue_t gPrefsQueue = nil;
 
@@ -78,7 +73,7 @@ static void gma_ensureState(void) {
     dispatch_once(&onceToken, ^{
         gPendingActionsQueue = dispatch_queue_create("com.tb.gmailactions.pending", DISPATCH_QUEUE_SERIAL);
         gPrefsQueue = dispatch_queue_create("com.tb.gmailactions.prefs", DISPATCH_QUEUE_SERIAL);
-        gPendingChainedActions = [NSMutableDictionary dictionary];
+        gPendingChains = [GMAChainStore new];
         gNativeActionsCache = [NSMutableDictionary dictionary];
     });
 }
@@ -168,9 +163,17 @@ static BOOL gma_isOptionEnabled(NSString *key, BOOL defaultVal) {
         valObj = gCachedPrefs[key];
     });
 
-    if (valObj != nil) {
-        return [valObj boolValue];
+    if ([valObj isKindOfClass:[NSNumber class]]) {
+        double number = [valObj doubleValue];
+        return (number == 0.0 || number == 1.0) ? (BOOL)[valObj boolValue] : defaultVal;
     }
+    if ([valObj isKindOfClass:[NSString class]]) {
+        NSString *value = [valObj lowercaseString];
+        if ([@[@"1", @"true", @"yes"] containsObject:value]) return YES;
+        if ([@[@"0", @"false", @"no"] containsObject:value]) return NO;
+        return defaultVal;
+    }
+    if (valObj != nil) return defaultVal;
 
     // Direct CFPreferences query fallback
     CFStringRef appID = CFSTR("com.tb.gmailactions");
@@ -349,186 +352,89 @@ static void gma_rebuildAndRegisterCategories(void) {
 static void gma_settingsChanged(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {
     gma_auditLog("Received com.tb.gmailactions/settingschanged notification!\n");
     gma_reloadPreferences();
+    if (!gma_isOptionEnabled(@"enabled", YES)) {
+        dispatch_sync(gPendingActionsQueue, ^{
+            [gPendingChains disablePendingActions];
+        });
+    }
     gma_rebuildAndRegisterCategories();
 }
 
 #pragma mark - State Management
 
-static NSString *gma_keyForUserInfo(NSDictionary *userInfo) {
-    if (![userInfo isKindOfClass:[NSDictionary class]]) return nil;
-
-    NSArray<NSString *> *idKeys = @[@"c", @"gcm.message_id", @"google.c.a.c_id", @"mid", @"i", @"m", @"t"];
-    for (NSString *k in idKeys) {
-        id val = userInfo[k];
-        if (val && ![val isKindOfClass:[NSNull class]]) {
-            NSString *desc = [val description];
-            if (desc.length > 0) {
-                return [NSString stringWithFormat:@"%@_%@", k, desc];
-            }
-        }
-    }
-
-    id aps = userInfo[@"aps"];
-    if ([aps isKindOfClass:[NSDictionary class]]) {
-        id threadId = aps[@"thread-id"];
-        if (threadId && ![threadId isKindOfClass:[NSNull class]]) {
-            NSString *desc = [threadId description];
-            if (desc.length > 0) {
-                return [NSString stringWithFormat:@"aps_thread_%@", desc];
-            }
-        }
-    }
-
-    NSArray *allKeys = [[userInfo allKeys] sortedArrayUsingComparator:^NSComparisonResult(id a, id b) {
-        return [[a description] compare:[b description]];
-    }];
-    NSMutableString *fp = [NSMutableString string];
-    for (id k in allKeys) {
-        id v = userInfo[k];
-        [fp appendFormat:@"%@=%@;", [k description], [v description] ?: @""];
-    }
-    return fp.length > 0 ? fp : [NSString stringWithFormat:@"p_%p", userInfo];
+static NSTimeInterval gma_now(void) {
+    return [NSProcessInfo processInfo].systemUptime;
 }
 
-static void gma_pruneExpiredPendingLocked(CFAbsoluteTime now) {
-    if (gPendingChainedActions.count > 0) {
-        NSArray<NSString *> *keys = [gPendingChainedActions allKeys];
-        for (NSString *k in keys) {
-            NSDictionary *entry = gPendingChainedActions[k];
-            if (![entry isKindOfClass:[NSDictionary class]]) {
-                [gPendingChainedActions removeObjectForKey:k];
-                continue;
-            }
-            CFAbsoluteTime ts = [entry[@"ts"] doubleValue];
-            if ((now - ts) > kGMAInFlightTimeoutSeconds) {
-                [gPendingChainedActions removeObjectForKey:k];
-            }
-        }
-    }
-    if (gInFlightChainedAction != 0 && (now - gInFlightChainedTimestamp) > kGMAInFlightTimeoutSeconds) {
-        gInFlightChainedAction = 0;
-        gInFlightChainedTimestamp = 0;
-        gInFlightChainedKey = nil;
-    }
+// Each forwarded completion is a distinct block, allowing exact correlation
+// even across decryption when Gmail forwards the same block but changes payloads.
+static void (^gma_wrapCompletion(void (^completion)(void)))(void) {
+    if (!completion) return nil;
+    return [^{ completion(); } copy];
 }
 
-static void gma_markPendingChainedAction(NSDictionary *userInfo, NSInteger chainedActionID) {
-    gma_ensureState();
-    if (userInfo && [userInfo isKindOfClass:[NSDictionary class]]) {
-        objc_setAssociatedObject(userInfo, &kChainedActionKey, @(chainedActionID), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    NSString *key = gma_keyForUserInfo(userInfo);
-    dispatch_sync(gPendingActionsQueue, ^{
-        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-        gma_pruneExpiredPendingLocked(now);
-        if (key) {
-            gPendingChainedActions[key] = @{ @"action": @(chainedActionID), @"ts": @(now) };
-        }
-        gInFlightChainedAction = chainedActionID;
-        gInFlightChainedTimestamp = now;
-        gInFlightChainedKey = [key copy];
+static NSInteger gma_secondaryAction(NSString *identifier) {
+    if ([identifier isEqualToString:kGmailActionMarkAsReadAndArchiveStr]) return kGmailActionArchiveID;
+    if ([identifier isEqualToString:kGmailActionMarkAsReadAndDeleteStr]) return kGmailActionTrashID;
+    return 0;
+}
+
+static BOOL gma_secondaryAllowed(NSInteger action) {
+    if (!gma_isOptionEnabled(@"enabled", YES)) return NO;
+    if (action == kGmailActionArchiveID) return gma_isOptionEnabled(@"enableMarkAsReadAndArchive", YES);
+    if (action == kGmailActionTrashID) return gma_isOptionEnabled(@"enableMarkAsReadAndDelete", YES);
+    return NO;
+}
+
+static void gma_schedulePrune(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15.0 * NSEC_PER_SEC)), gPendingActionsQueue, ^{
+        [gPendingChains pruneAtTime:gma_now()];
     });
 }
 
-static NSInteger gma_propagateInFlightChainedAction(NSDictionary *decUserInfo) {
+static void gma_beginChainContext(NSDictionary *info, void (^completion)(void), NSInteger action) {
     gma_ensureState();
-    __block NSInteger result = 0;
-    if (decUserInfo && [decUserInfo isKindOfClass:[NSDictionary class]]) {
-        NSNumber *tag = objc_getAssociatedObject(decUserInfo, &kChainedActionKey);
-        if (tag) {
-            result = [tag integerValue];
-        }
-    }
-
-    NSString *decKey = gma_keyForUserInfo(decUserInfo);
     dispatch_sync(gPendingActionsQueue, ^{
-        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-        gma_pruneExpiredPendingLocked(now);
-        if (result == 0 && decKey) {
-            NSDictionary *entry = gPendingChainedActions[decKey];
-            if (entry) {
-                result = [entry[@"action"] integerValue];
-            }
-        }
-        if (result == 0 && gInFlightChainedAction != 0 && (now - gInFlightChainedTimestamp) <= kGMAInFlightTimeoutSeconds) {
-            result = gInFlightChainedAction;
-        }
-        if (result != 0 && gInFlightChainedKey && (!decKey || ![gInFlightChainedKey isEqualToString:decKey])) {
-            [gPendingChainedActions removeObjectForKey:gInFlightChainedKey];
-        }
+        [gPendingChains beginWithInfo:info completion:completion action:action now:gma_now()];
     });
-
-    return result;
+    gma_schedulePrune();
 }
 
-static void gma_clearPendingChainedAction(NSDictionary *userInfo) {
+static void gma_advanceChainContext(NSDictionary *info, void (^incoming)(void), void (^outgoing)(void), NSInteger action) {
     gma_ensureState();
-    if (userInfo && [userInfo isKindOfClass:[NSDictionary class]]) {
-        objc_setAssociatedObject(userInfo, &kChainedActionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    NSString *key = gma_keyForUserInfo(userInfo);
     dispatch_sync(gPendingActionsQueue, ^{
-        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-        gma_pruneExpiredPendingLocked(now);
-        if (key) {
-            [gPendingChainedActions removeObjectForKey:key];
-        }
-        if (gInFlightChainedKey) {
-            [gPendingChainedActions removeObjectForKey:gInFlightChainedKey];
-        }
-        gInFlightChainedAction = 0;
-        gInFlightChainedTimestamp = 0;
-        gInFlightChainedKey = nil;
+        [gPendingChains advanceWithInfo:info incomingCompletion:incoming outgoingCompletion:outgoing
+                         explicitAction:action now:gma_now()];
     });
+    gma_schedulePrune();
 }
 
-static NSInteger gma_consumePendingChainedAction(NSDictionary *userInfo) {
+static NSInteger gma_consumeChainContext(NSDictionary *info, void (^completion)(void), NSInteger explicitAction) {
     gma_ensureState();
-    __block NSInteger result = 0;
-    if (userInfo && [userInfo isKindOfClass:[NSDictionary class]]) {
-        NSNumber *tag = objc_getAssociatedObject(userInfo, &kChainedActionKey);
-        if (tag) {
-            result = [tag integerValue];
-            objc_setAssociatedObject(userInfo, &kChainedActionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-    }
-
-    NSString *key = gma_keyForUserInfo(userInfo);
+    __block NSInteger action = 0;
     dispatch_sync(gPendingActionsQueue, ^{
-        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-        gma_pruneExpiredPendingLocked(now);
-
-        if (key) {
-            NSDictionary *entry = gPendingChainedActions[key];
-            if (entry) {
-                if (result == 0) {
-                    result = [entry[@"action"] integerValue];
-                }
-                [gPendingChainedActions removeObjectForKey:key];
-            }
-        }
-
-        if (result != 0) {
-            if (gInFlightChainedAction == result || (key && gInFlightChainedKey && [key isEqualToString:gInFlightChainedKey])) {
-                if (gInFlightChainedKey) {
-                    [gPendingChainedActions removeObjectForKey:gInFlightChainedKey];
-                }
-                gInFlightChainedAction = 0;
-                gInFlightChainedTimestamp = 0;
-                gInFlightChainedKey = nil;
-            }
-        } else if (gInFlightChainedAction != 0 && (now - gInFlightChainedTimestamp) <= kGMAInFlightTimeoutSeconds) {
-            result = gInFlightChainedAction;
-            if (gInFlightChainedKey) {
-                [gPendingChainedActions removeObjectForKey:gInFlightChainedKey];
-            }
-            gInFlightChainedAction = 0;
-            gInFlightChainedTimestamp = 0;
-            gInFlightChainedKey = nil;
-        }
+        action = [gPendingChains consumeWithInfo:info completion:completion explicitAction:explicitAction now:gma_now()];
     });
+    gma_schedulePrune();
+    return action;
+}
 
-    return result;
+static BOOL gma_normalizeResponse(UNNotificationResponse *response) {
+    if (!response) return NO;
+    @try {
+        [response setValue:kGmailActionMarkAsReadStr forKey:@"actionIdentifier"];
+    } @catch (NSException *exception) {
+        // Older Gmail/iOS combinations require the ivar fallback below.
+    }
+    if ([response.actionIdentifier isEqualToString:kGmailActionMarkAsReadStr]) return YES;
+    @try {
+        Ivar ivar = class_getInstanceVariable([UNNotificationResponse class], "_actionIdentifier");
+        const char *type = ivar ? ivar_getTypeEncoding(ivar) : NULL;
+        if (type && type[0] == '@') object_setIvar(response, ivar, kGmailActionMarkAsReadStr);
+    } @catch (NSException *exception) {
+        return NO;
+    }
+    return [response.actionIdentifier isEqualToString:kGmailActionMarkAsReadStr];
 }
 
 #pragma mark - 1. Notification Category & Action Registration
@@ -556,13 +462,12 @@ static NSInteger gma_consumePendingChainedAction(NSDictionary *userInfo) {
         return orig;
     }
 
-    NSArray<NSNumber *> *effectiveOrig = (orig.count > 0) ? orig : gma_defaultNativeActionIDsForCategoryType(categoryType);
-
-    // Master Switch Check
+    // Disabled means exactly stock, including nil/empty action arrays.
     if (!gma_isOptionEnabled(@"enabled", YES)) {
-        gma_auditLog("Tweak disabled via master switch, returning stock actions.\n");
-        return effectiveOrig;
+        return orig;
     }
+
+    NSArray<NSNumber *> *effectiveOrig = (orig.count > 0) ? orig : gma_defaultNativeActionIDsForCategoryType(categoryType);
 
     NSMutableArray<NSNumber *> *ordered = [NSMutableArray array];
 
@@ -628,6 +533,7 @@ static NSInteger gma_consumePendingChainedAction(NSDictionary *userInfo) {
 }
 
 - (NSString *)getActionTitleForIdentifier:(NSInteger)identifier {
+    if (!gma_isOptionEnabled(@"enabled", YES)) return %orig;
     if (identifier == kGmailActionMarkAsReadAndArchiveID) {
         return kMarkAsReadAndArchiveTitle;
     }
@@ -639,6 +545,7 @@ static NSInteger gma_consumePendingChainedAction(NSDictionary *userInfo) {
 
 - (UNNotificationAction *)generateActionWithIdentifier:(NSInteger)identifier {
     gHelperInstance = self;
+    if (!gma_isOptionEnabled(@"enabled", YES)) return %orig;
     UNNotificationAction *act = nil;
     if (identifier == kGmailActionMarkAsReadAndArchiveID) {
         act = [UNNotificationAction actionWithIdentifier:kGmailActionMarkAsReadAndArchiveStr
@@ -668,31 +575,23 @@ static NSInteger gma_consumePendingChainedAction(NSDictionary *userInfo) {
 }
 
 - (BOOL)canOpenInForegroundForIdentifier:(NSString *)identifier {
-    if ([identifier isEqualToString:kGmailActionMarkAsReadStr] ||
-        [identifier isEqualToString:kGmailActionMarkAsReadAndArchiveStr] ||
-        [identifier isEqualToString:kGmailActionMarkAsReadAndDeleteStr]) {
+    if (gma_secondaryAction(identifier) != 0 ||
+        (gma_isOptionEnabled(@"enabled", YES) && [identifier isEqualToString:kGmailActionMarkAsReadStr])) {
         return NO;
     }
     return %orig;
 }
 
 - (NSInteger)convertActionIdentifier:(NSString *)identifier {
-    if ([identifier isEqualToString:kGmailActionMarkAsReadAndArchiveStr]) {
-        return kGmailActionArchiveID;
-    }
-    if ([identifier isEqualToString:kGmailActionMarkAsReadAndDeleteStr]) {
-        return kGmailActionTrashID;
-    }
+    // A combined identifier must never convert straight to a destructive
+    // native action if it reaches a guard before response normalization.
+    if (gma_secondaryAction(identifier) != 0) return kGmailActionMarkAsReadID;
     return %orig;
 }
 
 - (void)logMetricsForIdentifier:(NSString *)identifier {
-    if ([identifier isEqualToString:kGmailActionMarkAsReadAndArchiveStr]) {
-        %orig(kGmailActionArchiveStr);
-        return;
-    }
-    if ([identifier isEqualToString:kGmailActionMarkAsReadAndDeleteStr]) {
-        %orig(kGmailActionTrashStr);
+    if (gma_secondaryAction(identifier) != 0) {
+        %orig(kGmailActionMarkAsReadStr);
         return;
     }
     %orig;
@@ -718,37 +617,26 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
         }
     }
 
-    NSInteger chainedID = 0;
-    if ([actionID isEqualToString:kGmailActionMarkAsReadAndArchiveStr]) {
-        chainedID = kGmailActionArchiveID;
-    } else if ([actionID isEqualToString:kGmailActionMarkAsReadAndDeleteStr]) {
-        chainedID = kGmailActionTrashID;
-    }
-
+    NSInteger chainedID = gma_secondaryAction(actionID);
+    BOOL plainRead = [actionID isEqualToString:kGmailActionMarkAsReadStr];
     if (chainedID != 0) {
-        if (response) {
-            objc_setAssociatedObject(response, &kChainedActionKey, @(chainedID), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        // Do not retain a pending secondary action if native validation could
+        // see an unsupported custom identifier. Never guess another request.
+        if (!gma_normalizeResponse(response)) {
+            gma_auditLog("Combined action unavailable: response normalization failed\n");
+            if (completionHandler) completionHandler();
+            return;
         }
-        gma_markPendingChainedAction(userInfo, chainedID);
-
-        // Normalize actionIdentifier to @"10" (native Mark as Read) so early validation checks pass
-        BOOL updated = NO;
-        @try {
-            [response setValue:kGmailActionMarkAsReadStr forKey:@"actionIdentifier"];
-            updated = [response.actionIdentifier isEqualToString:kGmailActionMarkAsReadStr];
-        } @catch (NSException *exception) {
-            updated = NO;
-        }
-        if (!updated && response) {
-            Ivar ivar = class_getInstanceVariable([UNNotificationResponse class], "_actionIdentifier");
-            if (ivar) {
-                object_setIvar(response, ivar, kGmailActionMarkAsReadStr);
-            }
-        }
-    } else if ([actionID isEqualToString:kGmailActionMarkAsReadStr]) {
-        gma_clearPendingChainedAction(userInfo);
+    } else if (!plainRead || !gma_isOptionEnabled(@"enabled", YES)) {
+        %orig;
+        return;
     }
-    %orig;
+
+    // Ordinary native reads are tracked as well: a later response must not
+    // inherit the archive/trash requested for another notification.
+    void (^wrapped)(void) = gma_wrapCompletion(completionHandler);
+    gma_beginChainContext(userInfo, wrapped, gma_secondaryAllowed(chainedID) ? chainedID : 0);
+    %orig(center, response, wrapped);
 }
 
 - (void)passDecryptedNotificationToService:(id)service
@@ -756,25 +644,17 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
                           decryptedContent:(UNNotificationContent *)decryptedContent
                          completionHandler:(void (^)(void))completionHandler {
     NSDictionary *decUserInfo = (decryptedContent && [decryptedContent respondsToSelector:@selector(userInfo)]) ? decryptedContent.userInfo : nil;
-    NSInteger chainedID = 0;
-    if ([actionIdentifier isEqualToString:kGmailActionMarkAsReadAndArchiveStr]) {
-        chainedID = kGmailActionArchiveID;
-    } else if ([actionIdentifier isEqualToString:kGmailActionMarkAsReadAndDeleteStr]) {
-        chainedID = kGmailActionTrashID;
-    } else if ([actionIdentifier isEqualToString:kGmailActionMarkAsReadStr]) {
-        chainedID = gma_propagateInFlightChainedAction(decUserInfo);
-    }
-
-    if (chainedID != 0) {
-        if (decUserInfo) {
-            gma_markPendingChainedAction(decUserInfo, chainedID);
-        }
-        // Route through HUBUserNotificationsServiceImpl using native Mark as Read (@"10")
-        // so unknown-action guards and upgrade checks treat it as a valid background action.
-        %orig(service, kGmailActionMarkAsReadStr, decryptedContent, completionHandler);
+    NSInteger chainedID = gma_secondaryAction(actionIdentifier);
+    BOOL plainRead = [actionIdentifier isEqualToString:kGmailActionMarkAsReadStr];
+    if (chainedID == 0 && (!plainRead || !gma_isOptionEnabled(@"enabled", YES))) {
+        %orig;
         return;
     }
-    %orig;
+
+    void (^wrapped)(void) = gma_wrapCompletion(completionHandler);
+    NSInteger explicitIntent = gma_secondaryAllowed(chainedID) ? chainedID : -chainedID;
+    gma_advanceChainContext(decUserInfo, completionHandler, wrapped, explicitIntent);
+    %orig(service, kGmailActionMarkAsReadStr, decryptedContent, wrapped);
 }
 
 %end
@@ -787,13 +667,17 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
                         notificationUserInfo:(NSDictionary *)userInfo
                       fromRemoteNotification:(BOOL)fromRemote
                            completionHandler:(void (^)(void))completionHandler {
-    NSInteger chainedAction = 0;
-    if ([identifier isEqualToString:kGmailActionMarkAsReadAndArchiveStr]) {
-        chainedAction = kGmailActionArchiveID;
-    } else if ([identifier isEqualToString:kGmailActionMarkAsReadAndDeleteStr]) {
-        chainedAction = kGmailActionTrashID;
-    } else if ([identifier isEqualToString:kGmailActionMarkAsReadStr]) {
-        chainedAction = gma_consumePendingChainedAction(userInfo);
+    NSInteger explicitAction = gma_secondaryAction(identifier);
+    BOOL plainRead = [identifier isEqualToString:kGmailActionMarkAsReadStr];
+    if (explicitAction == 0 && (!plainRead || !gma_isOptionEnabled(@"enabled", YES))) {
+        %orig;
+        return;
+    }
+
+    NSInteger explicitIntent = gma_secondaryAllowed(explicitAction) ? explicitAction : -explicitAction;
+    NSInteger chainedAction = gma_consumeChainContext(userInfo, completionHandler, explicitIntent);
+    if (![userInfo isKindOfClass:[NSDictionary class]] || userInfo.count == 0 || !gma_secondaryAllowed(chainedAction)) {
+        chainedAction = 0;
     }
 
     if (chainedAction != 0) {
@@ -837,6 +721,10 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
                     return;
                 }
                 didTriggerStep2 = YES;
+                if (!gma_secondaryAllowed(chainedAction)) {
+                    finishChain();
+                    return;
+                }
                 if ([self respondsToSelector:@selector(handleBackgroundActionWithIdentifier:notificationUserInfo:fromRemoteNotification:completionHandler:)]) {
                     [self handleBackgroundActionWithIdentifier:secondActionStr
                                           notificationUserInfo:userInfo
@@ -851,6 +739,11 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
         return;
     }
 
+    // A stale custom button or failed correlation can at most mark as read.
+    if (explicitAction != 0) {
+        %orig(kGmailActionMarkAsReadStr, userInfo, fromRemote, completionHandler);
+        return;
+    }
     %orig;
 }
 

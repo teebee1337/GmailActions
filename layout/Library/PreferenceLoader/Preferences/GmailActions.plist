@@ -158,7 +158,7 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
-			<string>GmailActions v1.1.1 by tb • Changes apply immediately without respring.</string>
+			<string>GmailActions v1.1.2 by tb • Changes apply without a respring; reopen Gmail if necessary.</string>
 		</dict>
 	</array>
 </dict>

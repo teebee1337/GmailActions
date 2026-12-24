@@ -10,7 +10,7 @@ Adds buttons when long-pressing or expanding mail notifications from the Lock Sc
 - Mark as Read & Delete
 - Toggle stock buttons (Archive, Trash, Reply, Reply All)
 
-Changes in Settings apply immediately without a respring.
+Changes in Settings apply without a respring. Reopen Gmail if its notification actions have not refreshed. Combined actions perform the secondary operation only when the originating notification can be identified unambiguously.
 
 ### Installation
 Download the latest `.deb` from the [Releases](https://github.com/teebee1337/GmailActions/releases) page and install it with Sileo, Zebra, or Filza.
